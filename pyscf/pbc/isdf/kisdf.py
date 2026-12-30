@@ -31,10 +31,12 @@ from pyscf.pbc import tools
 from pyscf.pbc.df import fft
 from pyscf.pbc.lib import kpts_helper
 from pyscf.pbc.lib.kpts_helper import KPT_DIFF_TOL
+from ._exchange import _block_size, _kfft, block_kernel, contract, exchange, spatial_blocks
 from ._pivots import select_points
 
 METRIC_REG = getattr(__config__, 'pbc_isdf_metric_reg', 1e-12)
 POINTS_PER_AO = getattr(__config__, 'pbc_isdf_points_per_ao', 24)
+SCREEN_TOL = getattr(__config__, 'pbc_isdf_screen_tol', None)
 
 
 def _mesh_order(cell, kpts):
@@ -60,16 +62,6 @@ def _transfers(cell, kpts, kmesh):
     q = cell.make_kpts(kmesh, wrap_around=True, with_gamma_point=True)
     grid = np.indices(kmesh).reshape(3, -1)
     return q, np.ravel_multi_index(-grid, kmesh, mode='wrap'), None
-
-
-def _kfft(a, mesh, inverse=False):
-    transform = spfft.ifftn if inverse else spfft.fftn
-    return transform(a.reshape(*mesh, *a.shape[1:]), axes=(0, 1, 2), overwrite_x=True).reshape(a.shape)
-
-
-def _block_size(max_memory, elements):
-    available = (max_memory - lib.current_memory()[0]) * 2**20
-    return max(1, int(available // (np.dtype(complex).itemsize * elements)))
 
 
 def _grams(ao, x, kmesh, index, unique, max_memory):
@@ -134,24 +126,6 @@ def _project(df, gram, coords, q, self_conj):
     return v, freq[:, 0].real * (cell.vol / ng)
 
 
-def _exchange(x, xd, kernel, kmesh, index, max_memory):
-    """Contract independent blocks of interpolation rows, retaining complex D."""
-    nk, p, _ = x.shape
-    xh = x.conj().transpose(0, 2, 1)
-    out = np.zeros_like(xd, dtype=complex)
-    for i, j in lib.prange(0, p, _block_size(max_memory, 3 * nk * p)):
-        pair = xd[:, i:j] @ xh
-        v = kernel[:, i:j]
-        if kmesh:
-            pair = _kfft(pair, kmesh)
-            pair *= v
-            pair = _kfft(pair, kmesh, inverse=True)
-        else:
-            pair = np.asarray([np.einsum('kpq,kpq->pq', pair, v[row]) for row in index])
-        out[:, i:j] = pair @ x
-    return xh @ out
-
-
 class KISDF(fft.FFTDF):
     """Density-matrix J/K for full three-dimensional k-point samples.
 
@@ -169,22 +143,30 @@ class KISDF(fft.FFTDF):
         exact_j: Compute J with FFTDF and fit only exchange.
         use_fft: Use cyclic exchange convolution for complete regular meshes.
             Incomplete or irregular samples always use direct summation.
+        screen_tol: Enable spatial blocks for a positive tolerance. Short
+            range kernels are screened by block maximum. For other ranges
+            this bounds each skipped exchange block's contribution to an
+            AO matrix element, not the total error. None keeps dense ISDF.
+            The AO and short-range cutoffs are capped by pbc_isdf_ao_tol
+            and pbc_isdf_kernel_tol. Fits with fewer than pbc_isdf_min_blocks
+            blocks of at most pbc_isdf_block_size points stay dense.
     """
 
-    _keys = {'ratio', 'partition', 'exact_j', 'use_fft', 'pivots', 'kmesh'}
+    _keys = {'ratio', 'partition', 'exact_j', 'use_fft', 'screen_tol', 'pivots', 'kmesh'}
 
     def __init__(self, cell, kpts=None, *, ratio=POINTS_PER_AO, partition='global',
-                 exact_j=False, use_fft=True):
+                 exact_j=False, use_fft=True, screen_tol=SCREEN_TOL):
         super().__init__(cell, kpts)
         self.ratio = ratio
         self.partition = partition
         self.exact_j = exact_j
         self.use_fft = use_fft
+        self.screen_tol = screen_tol
         self.reset()
 
     def reset(self, cell=None):
         super().reset(cell)
-        self._signature = self._x = self._overlap = self._index = None
+        self._signature = self._x = self._overlap = self._index = self._blocks = None
         self.pivots = self.kmesh = None
         self._j, self._k, self._madelung = {}, {}, {}
         return self
@@ -197,7 +179,8 @@ class KISDF(fft.FFTDF):
 
     def _prepare(self):
         kpts = self.kpts.reshape(-1, 3)
-        signature = (self.cell, tuple(self.mesh), kpts.tobytes(), self.ratio, self.partition, self.use_fft)
+        signature = (self.cell, tuple(self.mesh), kpts.tobytes(), self.ratio, self.partition,
+                     self.use_fft, self.screen_tol)
         if self._signature == signature:
             return
         if self.cell.dimension != 3:
@@ -206,6 +189,9 @@ class KISDF(fft.FFTDF):
             raise ValueError('ratio must be finite and positive')
         if self.partition not in ('global', 'voronoi'):
             raise ValueError("partition must be 'global' or 'voronoi'")
+        tol = self.screen_tol
+        if tol is not None and (not isinstance(tol, Real) or isinstance(tol, bool) or not 0 < tol < np.inf):
+            raise ValueError('screen_tol must be finite and positive or None')
         if not len(kpts):
             raise ValueError('At least one k point is required')
         self.reset()
@@ -222,33 +208,52 @@ class KISDF(fft.FFTDF):
         coords = cell.get_uniform_grids(self.mesh)
         kpts = self.kpts.reshape(-1, 3)[self._order]
         ao = np.ascontiguousarray(cell.eval_gto('PBCGTOval', coords, kpts=kpts))
-        if self._x is None:
+        if self.pivots is None:
             self.pivots = select_points(cell, self.mesh, coords, ao, self.ratio, self.partition)
-            self._x = np.ascontiguousarray(ao[:, self.pivots])
         x = self._x
+        if x is None:
+            x = np.ascontiguousarray(ao[:, self.pivots])
+            if self.screen_tol is not None and self._blocks is None:
+                self._blocks = spatial_blocks(cell, coords[self.pivots], x, self.screen_tol)
+            if self._blocks is None:
+                self._x = x
+        v = None
         if with_k:
             qpts, neg, self._index = _transfers(cell, kpts, self.kmesh)
             unique = np.flatnonzero(np.arange(len(qpts)) <= neg)
-            v = np.empty((len(qpts), x.shape[1], x.shape[1]), dtype=complex)
+            if self._blocks is None or len(qpts) > 1:
+                v = np.empty((len(qpts), x.shape[1], x.shape[1]), dtype=complex)
         else:
             qpts, neg, unique = np.zeros((1, 3)), [0], [0]
         grams = _grams(ao, x, self.kmesh, self._index, unique, self.max_memory)
         for iq, gram in zip(unique, grams):
             matrix, weights = _project(self, gram, coords, qpts[iq], iq == neg[iq])
             if iq == 0:
-                self._j[omega] = matrix
+                if self._blocks is None:
+                    self._j[omega] = matrix
                 # The FFTDF Ewald term acts on the G=0 component of the fit.
                 if self._overlap is None:
-                    self._overlap = x.conj().transpose(0, 2, 1) @ (weights[:, None] * x)
-            if with_k:
+                    overlap = x.conj().transpose(0, 2, 1) @ (weights[:, None] * x)
+                    self._overlap = overlap[self._inverse]
+            if v is not None:
                 v[iq] = matrix
                 v[neg[iq]] = matrix.conj()
+        if with_k and self.kmesh and not self.use_fft:
+            grid = np.indices(self.kmesh).reshape(3, -1)
+            self._index = np.ravel_multi_index(grid[:, :, None] - grid[:, None], self.kmesh, mode='wrap')
+        if self._blocks is not None:
+            if v is None:
+                # J alone and single-k exchange need only the real q=0 matrix.
+                v = matrix[None]
+            nk = len(kpts) if with_k else 1
+            mesh = self.kmesh if self.use_fft else None
+            self._j[omega] = block_kernel(self._blocks, v, nk, mesh, omega, self.screen_tol)
+            if with_k:
+                self._k[omega] = self._j[omega]
+            return
         if with_k:
             if self.kmesh and self.use_fft:
                 v = _kfft(v, self.kmesh)
-            elif self.kmesh:
-                grid = np.indices(self.kmesh).reshape(3, -1)
-                self._index = np.ravel_multi_index(grid[:, :, None] - grid[:, None], self.kmesh, mode='wrap')
             v /= len(kpts)
             self._k[omega] = v
 
@@ -297,28 +302,22 @@ class KISDF(fft.FFTDF):
             if not with_k:
                 return vj.reshape(dm.shape), None
         self._build(with_k)
-        x = self._x
-        xh = x.conj().transpose(0, 2, 1)
+        fit_j = with_j and not self.exact_j
+        if self._blocks is None:
+            j, vk = self._contract_dense(dms, fit_j, with_k)
+            x = self._x
+        else:
+            j, vk = contract(self, dms, fit_j, with_k)
+            x = self._blocks[0].x
+        if fit_j:
+            vj = j
         omega = self.cell.omega
-        if with_j and not self.exact_j:
-            vj = np.empty_like(dms, dtype=complex)
-        if with_k:
-            vk = np.empty_like(dms, dtype=complex)
-            if exxdiv == 'ewald' and omega not in self._madelung:
+        if with_k and exxdiv == 'ewald':
+            if omega not in self._madelung:
                 self._madelung[omega] = tools.pbc.madelung(self.cell, installed)
-        for i, d in enumerate(dms):
-            d = d[self._order]
-            xd = x @ d
-            if with_j and not self.exact_j:
-                rho = np.einsum('kpi,kpi->p', xd, x.conj()) / nk
-                potential = self._j[omega] @ rho
-                vj[i] = (xh @ (potential[:, None] * x))[self._inverse]
-            if with_k:
-                k = _exchange(x, xd, self._k[omega], self.kmesh if self.use_fft else None,
-                              self._index, self.max_memory)
-                if exxdiv == 'ewald':
-                    k += self._madelung[omega] * (self._overlap @ d @ self._overlap)
-                vk[i] = k[self._inverse]
+            s = self._overlap
+            for i, d in enumerate(dms):
+                vk[i] += self._madelung[omega] * (s @ d @ s)
 
         def restore(value):
             if value is not None:
@@ -327,6 +326,25 @@ class KISDF(fft.FFTDF):
                 return value.reshape(dm.shape)
 
         return restore(vj), restore(vk)
+
+    def _contract_dense(self, dms, with_j, with_k):
+        omega = self.cell.omega
+        x = self._x
+        xh = x.conj().transpose(0, 2, 1)
+        vj = np.empty_like(dms, dtype=complex) if with_j else None
+        vk = np.empty_like(dms, dtype=complex) if with_k else None
+        for i, d in enumerate(dms):
+            d = d[self._order]
+            xd = x @ d
+            if with_j:
+                rho = np.einsum('kpi,kpi->p', xd, x.conj()) / len(x)
+                potential = self._j[omega] @ rho
+                vj[i] = (xh @ (potential[:, None] * x))[self._inverse]
+            if with_k:
+                k = exchange(x, xd, self._k[omega], self.kmesh if self.use_fft else None,
+                             self._index, self.max_memory)
+                vk[i] = k[self._inverse]
+        return vj, vk
 
     def get_j(self, dm_kpts, hermi=1, kpts=None, kpts_band=None, omega=None):
         return self.get_jk(dm_kpts, hermi, kpts, kpts_band, with_k=False, omega=omega)[0]

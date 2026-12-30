@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 from numpy.testing import assert_allclose, assert_array_equal
@@ -210,6 +211,89 @@ class KnownValues(unittest.TestCase):
                     values.append(td.e[0][0])
                 results.append(values)
             assert_allclose(*results, atol=1e-6, rtol=0)
+
+
+@patch('pyscf.pbc.isdf._exchange.MIN_BLOCKS', 2)
+class BlockExchange(unittest.TestCase):
+    @patch('pyscf.pbc.isdf._exchange.BLOCK_SIZE', 2)
+    def test_complex_batch(self):
+        cell = make_cell()
+        cell.a = [[4, 0, 0], [.7, 3, 0], [.4, .3, 3]]
+        cell.build()
+        shifted = cell.make_kpts([3, 1, 1], scaled_center=[.03, .1, .07])[[2, 1, 0]]
+        irregular = cell.get_abs_kpts([[.1, 0, 0], [.22, .17, 0], [.3, .12, .04]])
+        rng = np.random.default_rng()
+        for kpts, partition, fft in ((np.zeros((1, 3)), 'global', True),
+                                    (shifted, 'voronoi', True), (shifted, 'global', False),
+                                    (irregular, 'voronoi', True)):
+            kw = dict(partition=partition, use_fft=fft)
+            dense = KISDF(cell, kpts, **kw)
+            sparse = KISDF(cell, kpts, screen_tol=1e-12, **kw)
+            re, im = rng.uniform(-1, 1, (2, 6, len(kpts), cell.nao, cell.nao))
+            dm = re + 1j * im
+            for omega in (0., -.11):
+                assert_allclose(sparse.get_j(dm, hermi=0, omega=omega),
+                                dense.get_j(dm, hermi=0, omega=omega), atol=1e-7, rtol=0)
+                for hermi, d in enumerate((dm, dm + dagger(dm))):
+                    opts = dict(hermi=hermi, omega=omega, exxdiv='ewald')
+                    ref = dense.get_jk(d, **opts)
+                    assert_allclose(sparse.get_jk(d, **opts), ref, atol=1e-7, rtol=0)
+                    self.assertGreater(len(sparse._blocks), 1)
+                    with patch.object(sparse, 'max_memory', 0):
+                        assert_allclose(sparse.get_jk(d, **opts), ref, atol=1e-7, rtol=0)
+
+    @patch('pyscf.pbc.isdf._exchange.BLOCK_SIZE', 1)
+    def test_local_support_and_screening(self):
+        cell = gto.M(a=np.diag([21., 6., 6.]), atom='H 0 0 0; H 10.5 0 0',
+                     mesh=[14, 4, 4], basis='gth-szv', pseudo='gth-pade', verbose=0, precision=1e-6)
+        dense = KISDF(cell)
+        fit = KISDF(cell, screen_tol=1e-12)
+        d = np.array([[1., 2j], [0., 4.]])
+        batch = np.array([d, dagger(d)])
+        assert_allclose(fit.get_jk(batch, hermi=0), dense.get_jk(batch, hermi=0), atol=1e-12, rtol=0)
+        self.assertEqual([a.x.shape[-1] for a in fit._blocks], [1, 1])
+        # Both directions are stored. Only the smaller transition is screened.
+        tiny = d.copy()
+        tiny[1, 0] = fit.screen_tol / abs(dense.get_k(d, hermi=0)[0, 1])
+        k = fit.get_k(tiny, hermi=0)
+        self.assertEqual(k[1, 0], 0)
+        self.assertNotEqual(k[0, 1], 0)
+        assert_allclose(k, dense.get_k(tiny, hermi=0), atol=fit.screen_tol, rtol=0)
+        assert_allclose(fit.get_k(dagger(tiny), hermi=0), dagger(k), atol=fit.screen_tol, rtol=0)
+
+        # Deliberately separate the off-site and on-site kernel magnitudes.
+        omega = -.11
+        ref = dense.get_k(d, hermi=0, omega=omega)
+        v = abs(dense._k[omega][0])
+        fit.screen_tol = (v[0, 1] + v[0, 0]) / 2
+        with patch('pyscf.pbc.isdf._exchange.KERNEL_TOL', fit.screen_tol):
+            k = fit.get_k(d, hermi=0, omega=omega)
+        self.assertEqual([len(row) for row in fit._k[omega]], [1, 1])
+        assert_allclose(k, np.diag(ref.diagonal()), atol=1e-12, rtol=0)
+        fit.get_k(d, hermi=0)
+        self.assertEqual([len(row) for row in fit._k[0]], [2, 2])
+        fit.screen_tol = None
+        assert_allclose(fit.get_k(d, hermi=0, omega=omega), ref, atol=1e-12, rtol=0)
+        self.assertIsNone(fit._blocks)
+
+    def test_single_block_and_invalid_tolerance(self):
+        fit = KISDF(make_cell(), screen_tol=1e-12).build()
+        self.assertIsNone(fit._blocks)
+        for tol in (True, np.inf, np.nan, -1., 0.):
+            fit.screen_tol = tol
+            with self.assertRaises(ValueError):
+                fit.build()
+
+    @patch('pyscf.pbc.isdf._exchange.BLOCK_SIZE', 1)
+    def test_exact_j_shape(self):
+        cell = make_cell()
+        fit = KISDF(cell, exact_j=True, screen_tol=1e-12)
+        dense = KISDF(cell, exact_j=True)
+        batch = densities(np.zeros((1, 3)))
+        for dm in (batch[0, 0], batch[:, None]):
+            values = fit.get_jk(dm, hermi=0, exxdiv='ewald')
+            self.assertEqual([v.shape for v in values], [dm.shape, dm.shape])
+            assert_allclose(values, dense.get_jk(dm, hermi=0, exxdiv='ewald'), atol=1e-12, rtol=0)
 
 
 if __name__ == '__main__':
