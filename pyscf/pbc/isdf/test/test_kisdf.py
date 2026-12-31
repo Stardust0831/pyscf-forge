@@ -81,6 +81,16 @@ class KnownValues(unittest.TestCase):
         fit.get_j(self.dm, hermi=0, omega=-.11)
         assert_allclose(fit.get_k(self.dm, hermi=0), k, atol=1e-14, rtol=0)
 
+    def test_ewald_equivalent_kpts(self):
+        for scaled in ([0., .22, 0.], [-.5, .17, .5]):
+            with self.subTest(scaled=scaled):
+                kpts = self.cell.get_abs_kpts([[k, 0, 0] for k in scaled])
+                fit = KISDF(self.cell, kpts)
+                ref = df.FFTDF(self.cell, kpts)
+                k = fit.get_k(self.dm, hermi=0, exxdiv='ewald')
+                expected = ref.get_jk(self.dm, hermi=0, with_j=False, exxdiv='ewald')[1]
+                assert_allclose(k, expected, atol=1e-5, rtol=0)
+
     def test_partitions(self):
         self.cell.a = [[4, 0, 0], [.7, 3, 0], [.4, .3, 3]]
         self.cell.build()
@@ -215,6 +225,36 @@ class KnownValues(unittest.TestCase):
 
 @patch('pyscf.pbc.isdf._exchange.MIN_BLOCKS', 2)
 class BlockExchange(unittest.TestCase):
+    @patch('pyscf.pbc.isdf._exchange.BLOCK_SIZE', 1)
+    def test_single_transfer_with_repeated_kpts(self):
+        cell = make_cell()
+        kpts = cell.get_abs_kpts([[.11, 0, 0]] * 3)
+        dm = densities(kpts)
+        fit = KISDF(cell, kpts, screen_tol=1e-12)
+        opts = dict(hermi=0, exxdiv='ewald')
+        ref = df.FFTDF(cell, kpts).get_jk(dm, **opts)
+        j = fit.get_j(dm, hermi=0)
+        assert_allclose(fit.get_jk(dm, **opts), ref, atol=1e-5, rtol=0)
+        self.assertGreater(len(fit._blocks), 1)
+        assert_allclose(fit.get_j(dm, hermi=0), j, atol=1e-12, rtol=0)
+
+    @patch('pyscf.pbc.isdf._exchange.BLOCK_SIZE', 1)
+    def test_ewald_equivalent_kpts(self):
+        cell = make_cell()
+        for scaled in ([0., .22, 0.], [-.5, .17, .5]):
+            with self.subTest(scaled=scaled):
+                kpts = cell.get_abs_kpts([[k, 0, 0] for k in scaled])
+                dm = densities(kpts)
+                fit = KISDF(cell, kpts, partition='voronoi', screen_tol=1e-12)
+                ref = df.FFTDF(cell, kpts)
+                for omega in (0., -.11, .33):
+                    opts = dict(hermi=0, omega=omega, exxdiv='ewald')
+                    k = fit.get_k(dm, **opts)
+                    self.assertIsNone(fit.kmesh)
+                    self.assertGreater(len(fit._blocks), 1)
+                    expected = ref.get_jk(dm, with_j=False, **opts)[1]
+                    assert_allclose(k, expected, atol=1e-5, rtol=0)
+
     @patch('pyscf.pbc.isdf._exchange.BLOCK_SIZE', 2)
     def test_complex_batch(self):
         cell = make_cell()

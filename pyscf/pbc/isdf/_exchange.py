@@ -102,7 +102,7 @@ def block_kernel(blocks, v, nk, kmesh, omega, tol):
     return rows
 
 
-def _charge(blocks, dm, kernel, kmesh, p):
+def _charge(blocks, dm, kernel, kmesh, p, kernel_nk):
     nk, nset = dm.shape[:2]
     rho = np.empty((nset, p), dtype=dm.dtype)
     for a in blocks:
@@ -113,13 +113,13 @@ def _charge(blocks, dm, kernel, kmesh, p):
     for a, row in zip(blocks, kernel):
         va = np.zeros((nset, len(a.points)), dtype=dm.dtype)
         for b, _, v in row:
-            # Recover the unscaled q=0 component from the exchange cache.
-            if len(v) == 1:
+            # Even a single q=0 block can represent several equivalent k points.
+            if kernel_nk == 1:
                 v0 = v[0]
             elif kmesh:
                 v0 = v.sum(axis=0)
             else:
-                v0 = v[0].real * nk
+                v0 = v[0].real * kernel_nk
             va += rho[:, b.points] @ v0.T
         potential[:, a.points] = va
     return potential
@@ -143,10 +143,11 @@ def contract(df, dms, with_j, with_k):
     dtype = np.result_type(dms, blocks[0].x)
     vj = np.zeros_like(dms, dtype=dtype) if with_j else None
     vk = np.zeros_like(dms, dtype=dtype) if with_k else None
+    kernel_nk = nk if omega in df._k else 1
     for i, j in lib.prange(0, len(dms), batch):
         dm = np.asarray(dms[i:j, df._order], dtype=dtype).swapaxes(0, 1)
         if with_j:
-            potential = _charge(blocks, dm, df._j[omega], kmesh, len(df.pivots))
+            potential = _charge(blocks, dm, df._j[omega], kmesh, len(df.pivots), kernel_nk)
         for ia, a in enumerate(blocks):
             xh = a.x.conj().transpose(0, 2, 1)[:, None]
             if with_j:

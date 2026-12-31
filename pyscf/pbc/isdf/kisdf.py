@@ -316,7 +316,11 @@ class KISDF(fft.FFTDF):
             if omega not in self._madelung:
                 self._madelung[omega] = tools.pbc.madelung(self.cell, installed)
             s = self._overlap
+            # Include every k' with zero transfer modulo a reciprocal vector.
+            equivalent = self._index == 0 if self.kmesh is None else None
             for i, d in enumerate(dms):
+                if equivalent is not None:
+                    d = np.einsum('kl,lij->kij', equivalent, d)
                 vk[i] += self._madelung[omega] * (s @ d @ s)
 
         def restore(value):
